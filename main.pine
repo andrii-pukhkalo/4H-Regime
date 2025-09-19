@@ -1,0 +1,528 @@
+//@version=6
+strategy("4H Trend Regime Strategy",
+     overlay=true,
+     initial_capital=10000,
+     commission_type=strategy.commission.percent, commission_value=0.00,
+     pyramiding=0,
+     default_qty_type=strategy.cash, 
+     default_qty_value=1000,
+     currency=currency.USDT,
+     calc_on_order_fills=true,
+     calc_on_every_tick=true)
+
+// --- Настройки тренда (HTF анализ) ---
+tf = input.timeframe("240", "Таймфрейм анализа (HTF)")
+lenFast = input.int(34, "EMA Fast (HTF)", minval=1)
+lenSlow = input.int(89, "EMA Slow (HTF)", minval=1)
+adxLen = input.int(14, "DMI Length (HTF)", minval=2)
+adxSmooth = input.int(14, "ADX Smoothing", minval=2)
+adxThresh = input.float(20, "Порог ADX", step=0.1)
+rsiLen = input.int(14, "RSI Length (HTF)", minval=2)
+rsiBull = input.int(55, "RSI порог бычий", minval=1, maxval=99)
+rsiBear = input.int(45, "RSI порог медвежий", minval=1, maxval=99)
+hhllLen = input.int(20, "Окно структуры HH/HL (баров HTF)", minval=5)
+thresh = input.int(3, "Порог суммы баллов (|score| ≥ порога)", minval=1)
+bgTransp = input.int(88, "Прозрачность фона", minval=0, maxval=100)
+
+// Веса сигналов
+wEmaCross = input.float(2.0, "Вес: EMA кросс")
+wEmaSlope = input.float(1.0, "Вес: Наклон EMA Fast")
+wDMI = input.float(2.0, "Вес: DMI/ADX")
+wRSI = input.float(1.0, "Вес: RSI режим")
+wStruct = input.float(2.0, "Вес: Структура HH/HL")
+
+// // --- Тактика (тейки/стоп) ---
+// tp1P = input.float(5.0, "TP1, %", step=0.1) / 100.0
+// tp2P = input.float(10.0, "TP2, %", step=0.1) / 100.0
+// tp3P = input.float(20.0, "TP3, %", step=0.1) / 100.0
+// tp4P = input.float(24.0, "TP4, %", step=0.1) / 100.0
+// slP  = input.float(10.0, "SL, % (от цены входа)", step=0.1) / 100.0
+// baseScale = input.int(25, "Базовая доля на TP1–TP3, %", minval=1, maxval=100)
+// closeAfterTP4 = input.bool(true, "Закрывать остаток сразу после TP4 (страховка)")
+
+take1Percent = input.float(20.0, "Take Profit 1 %")
+takePercent = input.float(60.0, "Take Profit %")
+stopPercent = input.float(20.0, "Stop Loss %")
+breakEvenPercent = input.float(5.0, "Break even %")
+
+// // Распределение долей: TP1..TP3 = baseScale (по остаткам), TP4 = весь остаток
+// tp1Qty = math.min(baseScale, 100)
+// tp2Qty = math.min(baseScale, 100 - tp1Qty)
+// tp3Qty = math.min(baseScale, 100 - tp1Qty - tp2Qty)
+// tp4Qty = 100 - tp1Qty - tp2Qty - tp3Qty
+
+// --- «Зона сделки» ---
+showZone = input.bool(true, "Рисовать 'зону сделки'")
+zoneOpacity = input.int(75, "Прозрачность зоны (0=непрозр., 100=прозр.)", minval=0, maxval=100)
+
+// --- Данные HTF ---
+htf_close = request.security(syminfo.tickerid, tf, close, barmerge.gaps_off, barmerge.lookahead_off)
+htf_high  = request.security(syminfo.tickerid, tf, high,  barmerge.gaps_off, barmerge.lookahead_off)
+htf_low   = request.security(syminfo.tickerid, tf, low,   barmerge.gaps_off, barmerge.lookahead_off)
+htf_hlc3  = request.security(syminfo.tickerid, tf, hlc3,  barmerge.gaps_off, barmerge.lookahead_off)
+
+emaFast = ta.ema(htf_hlc3, lenFast)
+emaSlow = ta.ema(htf_hlc3, lenSlow)
+
+// DMI/ADX и RSI
+[diPlus, diMinus, adx] = request.security(syminfo.tickerid, tf, ta.dmi(adxLen, adxSmooth), barmerge.gaps_off, barmerge.lookahead_off)
+rsi = ta.rsi(htf_close, rsiLen)
+
+// --- Сигналы тренда ---
+emaCrossSig = emaFast > emaSlow ? 1 : emaFast < emaSlow ? -1 : 0
+emaSlopeSig = emaFast > emaFast[1] ? 1 : emaFast < emaFast[1] ? -1 : 0
+dmiSig = adx > adxThresh ? (diPlus > diMinus ? 1 : diMinus > diPlus ? -1 : 0) : 0
+rsiSig = rsi > rsiBull ? 1 : rsi < rsiBear ? -1 : 0
+
+hhNow = ta.highest(htf_high, hhllLen)
+hhPrev = ta.highest(htf_high[hhllLen], hhllLen)
+llNow = ta.lowest(htf_low, hhllLen)
+llPrev = ta.lowest(htf_low[hhllLen], hhllLen)
+structSig = (hhNow > hhPrev and llNow > llPrev) ? 1 : (hhNow < hhPrev and llNow < llPrev) ? -1 : 0
+
+score = wEmaCross*emaCrossSig + wEmaSlope*emaSlopeSig + wDMI*dmiSig + wRSI*rsiSig + wStruct*structSig
+rawState = score >= thresh ? 1 : score <= -thresh ? -1 : 0
+var int state = 0
+state := rawState == 0 ? nz(state[1], 0) : rawState
+
+// --- Сигналы MACD ---
+
+shortLength = input.int(5, "MACD Fast Length")
+longLength  = input.int(34, "MACD Slow Length")
+sigLength   = input.int(5, "MACD Signal Length")
+
+ma(src, l) => ta.ema(src, l)
+sema = ma(close, shortLength)
+lema = ma(close, longLength)
+i1   = sema + ma(close - sema, shortLength)
+i2   = lema + ma(close - lema, longLength)
+macdl = i1 - i2
+macd  = sema - lema
+signal = ta.sma(macd, sigLength)
+
+// --- Входы только когда flat ---
+inPosition = strategy.position_size != 0
+
+// longSignal = state == 1 and state[1] != 1
+// shortSignal = state == -1 and state[1] != -1
+// if longSignal and not inPos
+//     strategy.entry("L", strategy.long)
+// // if shortSignal and not inPos
+// //     strategy.entry("S", strategy.short)
+
+// --- Входы ---
+// фильтр направления — state
+longFilter  = state == 1
+shortFilter = state == -1
+
+// // сигналы MACD
+// longTrigger  = ta.crossover(macd, signal)
+// shortTrigger = ta.crossunder(macd, signal)
+
+// --- MACD только внутри лонг-тренда
+longRegimeNow  = state == 1
+longRegimePrev = nz(state[1], 0) == 1
+
+//----
+trendChanged = state != state[1]
+//plotShapeLocation = state == 1 ? location.belowbar : location.abovebar
+
+plotchar(trendChanged and state == 1, location = location.belowbar, char = "📈", textcolor = color.white, text = "Up", color = #22ab94, size = size.tiny)
+plotchar(trendChanged and state == -1, location = location.abovebar, char = "📉", textcolor = color.white, text = "Down", color = #f23645, size = size.tiny)
+
+//----
+
+
+macdCrossUp   = ta.crossover(macd, signal)
+macdCrossDown = ta.crossunder(macd, signal)
+
+// Строгий вариант: кросс засчитывается только если и текущий, и предыдущий бары — в лонг-режиме
+longTrigger = longRegimeNow and longRegimePrev and macdCrossUp
+shortTrigger = (state == -1 and nz(state[1], 0) == -1) and macdCrossDown
+
+// --- Входы: только одна сделка за раз ---
+var bool isLongOpenned = false
+var float longStopPrice = na
+// var float longBEPrice = na
+var float longLimitPrice = na
+var float breakEvenPrice = na
+// if longTrigger and strategy.position_size == 0
+//     strategy.entry("L", strategy.long)
+
+// --- Анти-реэнтри: не больше одного лонга на бар и запрет реэнтри после выхода внутри бара
+// --- Анти-реэнтри: 1 вход на бар, запрет ре-входа в тот же бар после SL/TP
+var float  posAtBarOpen   = 0
+var bool enteredThisBar = false
+
+if barstate.isnew
+    posAtBarOpen   := strategy.position_size
+    enteredThisBar := false
+
+flat                = strategy.position_size == 0
+posWasOpenOnBarOpen = posAtBarOpen != 0
+
+// ! Важно: не используем сравнение с na
+canEnterLong = longTrigger and flat and not posWasOpenOnBarOpen and not enteredThisBar
+
+if canEnterLong
+    strategy.entry("L", strategy.long)
+    enteredThisBar := true
+    
+
+
+// if shortFilter and shortTrigger and not inPos
+//     strategy.entry("S", strategy.short)
+
+// --- Управление позициями ---
+// var bool longTp1Hit = false
+// var bool shortTp1Hit = false
+
+//inLong = strategy.position_size > 0
+// inShort = strategy.position_size < 0
+avg = strategy.position_avg_price
+
+// Сохраняем последнюю цену входа для зоны (если flat на этом баре)
+// var float lastAvg = na
+// if inLong or inShort
+//     lastAvg := avg
+
+// Факт частичного выхода (любой TP)
+// reducedNow = math.abs(strategy.position_size) < math.abs(strategy.position_size[1])
+
+// LONG блок
+
+// if inPosition
+//     log.error("Open=" + str.tostring(avg) + "; Take=" + str.tostring(longExitPrice) + "; Stoploss=" + str.tostring(longStopPrice))
+
+// var bool longExitNow = false
+// var bool take1Reached = false
+var bool isPositionInitialized = false
+
+var box profitBox = na
+var box lossBox = na
+var line divider = na
+var int boxDirection = 0  // 1 = long, -1 = short
+var int longPositionLeftIndex = na
+var int longPositionRightIndex = na
+var float longPositionOpenPrice = na
+var bool alertFired = false
+
+var bool breakEvenActivated = false
+
+var float stopPrice = na
+var float take1Price = na
+
+var bool sizeCalculated = false
+var float tp1size = na
+var float rest = na 
+
+if strategy.position_size > 0
+
+    if not sizeCalculated
+        tp1size := math.round(strategy.position_size * 30/100)
+        rest := strategy.position_size - tp1size
+        sizeCalculated := true
+    
+    longLimitPrice := avg * (1 + (takePercent/100)) // 60% 
+    take1Price := avg * (1 + (take1Percent/100)) // 0%
+    breakEvenPrice := avg * (1 + (breakEvenPercent/100)) // 0%
+    longStopPrice := avg * (1 - (stopPercent/100)) // 20%
+
+    log.error("=================")    
+    log.error("pos size: " + str.tostring(strategy.position_size))
+    log.error("tp1 size: " + str.tostring(tp1size))
+    log.error("rest size: " + str.tostring(rest))
+    log.error("total: " + str.tostring(rest+tp1size))
+    log.error("take1Price: " + str.tostring(take1Price))
+    log.error("=================")    
+
+
+    pair = syminfo.ticker
+    longEntry  = avg
+    takeProfit = array.from(longLimitPrice)
+    stopLoss   = longStopPrice
+    leverage   = "10x Cross"
+
+    // Собираем текст
+    line1 = "#" + pair + "\n"
+    line2 = "📉 Long Entry: " + str.tostring(longEntry, format.mintick) + "\n\n"
+    line3 = "___\n"
+    line4 = "Stop-Loss: " + str.tostring(stopLoss, format.mintick) + "\n"
+    line5 = "Leverage: " + leverage+ "\n\n"
+    
+    takes = "Take profits:\n"
+    for i = 0 to array.size(takeProfit) - 1
+        takes += str.tostring(i+1) + ": " + str.tostring(array.get(takeProfit, i), format.mintick) + "\n"
+
+    msg = line1 + line2 + takes + line3 + line4 + line5 
+
+    if not alertFired
+        alert(msg, alert.freq_once_per_bar_close)
+        alertFired := true
+    
+    if not breakEvenActivated
+        if high < breakEvenPrice
+            log.warning("stop price regular" + str.tostring(stopPrice))
+            stopPrice := longStopPrice
+        else
+            log.error(str.tostring("ATTENTION!!"))
+            stopPrice := avg * 1.01
+            breakEvenActivated := true
+            log.warning("stop price brek even" + str.tostring(stopPrice))
+
+    strategy.exit("L-TP1", from_entry="L", stop=stopPrice, limit=take1Price, qty = tp1size)
+    strategy.exit("L-REST", from_entry="L", stop=stopPrice, limit=longLimitPrice, qty = rest)
+
+    //log.error("Open=" + str.tostring(avg) + "; Take=" + str.tostring(longExitPrice) + "; Stoploss=" + str.tostring(longStopPrice))
+
+    // if (high >= longExitPrice)
+    //     strategy.close_all(immediately = true)
+    //     isLongOpenned := false
+    //     isPositionInitialized := false
+
+    // if (low <= longStopPrice)
+    //     strategy.close_all(immediately = true)
+    //     isLongOpenned := false
+    //     isPositionInitialized := false
+else
+    alertFired := false
+    breakEvenActivated := false
+    sizeCalculated := false
+    tp1size := na
+    rest := na
+
+
+    // Создаём на баре входа
+if showZone
+    if strategy.position_size > 0
+        if not isPositionInitialized
+            log.warning("INIT Box")
+            longPositionLeftIndex := bar_index
+            longPositionRightIndex := bar_index + 3
+
+            longPositionOpenPrice := close
+
+            //boxDirection := longTrigger ? 1 : -1
+            
+            // borderCol = boxDirection == 1 ? color.new(color.green, 0) : color.new(color.red, 0)
+            
+            // profit box
+            //profitBoxColor = boxDirection == 1 ? color.new(#22ab94, zoneOpacity) : color.new(color.red, zoneOpacity)    
+            profitBoxColor = color.new(#22ab94, zoneOpacity)
+            profitBox := box.new(left = longPositionLeftIndex, bottom = close, right = longPositionRightIndex, top = high)
+            box.set_top(profitBox, longLimitPrice)
+            box.set_bgcolor(profitBox, profitBoxColor)
+            box.set_border_color(profitBox, color.new(#22ab94, 100))
+
+            // divider 
+            
+            divider := line.new(x1 = bar_index, y1 = close, x2 = bar_index + 10, y2 = close, extend = extend.none, color=color.white, width=1)
+
+            // loss
+            lossBoxColor = boxDirection == 1 ? color.new(#f23645, zoneOpacity) : color.new(color.red, zoneOpacity)    
+            lossBox := box.new(left = longPositionLeftIndex, bottom = close, right = longPositionRightIndex, top = close)
+            box.set_bgcolor(lossBox, lossBoxColor)
+            box.set_border_color(lossBox, color.new(#22ab94, 100))
+            isPositionInitialized := true
+        else
+            
+            longPositionRightIndex := longPositionRightIndex >= bar_index + 1 ? longPositionRightIndex : bar_index + 1
+
+            box.set_top(profitBox, longLimitPrice)
+            box.set_right(profitBox, longPositionRightIndex >= bar_index + 1 ? longPositionRightIndex : bar_index + 1)
+
+            line.set_x2(divider, longPositionRightIndex >= bar_index + 1 ? longPositionRightIndex : bar_index + 1)
+
+            box.set_bottom(lossBox, longStopPrice)
+            box.set_right(lossBox, longPositionRightIndex >= bar_index + 1 ? longPositionRightIndex : bar_index + 1)    
+    else     
+        isPositionInitialized := false
+// else
+
+    // if (high >= longTP1 and take1Reached)
+    //     take1Reached := true
+    //     longBEPrice := avg
+    //     log.warning("longBEPrice=" + str.tostring(longBEPrice))
+    //     strategy.exit("L-TP1", from_entry="L", limit=longTP1, qty_percent=tp1Qty)
+
+    // if (high >= longTP2)
+    //     strategy.exit("L-TP2", from_entry="L", limit=longTP2, qty_percent=tp2Qty)
+
+    // if (high >= longTP3)
+    //     strategy.exit("L-TP3", from_entry="L", limit=longTP3, qty_percent=tp3Qty)
+
+    // if (high >= longTP4)
+    //     strategy.exit("L-TP4", from_entry="L", limit=longTP4, qty_percent=tp4Qty)
+    //     strategy.close("L", comment="Flat after TP4")
+
+    //log.info("<<END")
+
+    // longTp1Hit := longTp1Hit or (high >= longTP1) or reducedNow
+    // longHitTP4 = high >= longTP4
+    // longHitSL = (not longTp1Hit) and (low <= avg * (1 - slP))
+    // longHitBE = longTp1Hit and (low <= avg)
+    // longExitNow := longHitTP4 or longHitSL or longHitBE
+    //longStop = longTp1Hit ? avg : avg * (1 - slP)
+    // // тейки/стоп ставим только если не закрываемся на этом баре по BE/TP4
+    // if not longHitBE and not longHitTP4
+    //     strategy.exit("L-TP1", from_entry="L", limit=longTP1, qty_percent=tp1Qty)
+    //     strategy.exit("L-TP2", from_entry="L", limit=longTP2, qty_percent=tp2Qty)
+    //     strategy.exit("L-TP3", from_entry="L", limit=longTP3, qty_percent=tp3Qty)
+    //     strategy.exit("L-TP4", from_entry="L", limit=longTP4, qty_percent=tp4Qty)
+    // if not longHitBE
+    //     strategy.exit("L-STOP", from_entry="L", stop=longStop)
+    // // полное закрытие остатка
+    // if longHitBE
+    //     strategy.close("L", comment="BE close")
+    // else if closeAfterTP4 and longHitTP4
+    //     strategy.close("L", comment="Flat after TP4")
+
+    // if (low <= longBEPrice)
+    //     // strategy.close("L", comment="Hit BE")
+    //     longExitNow := true
+    //     strategy.exit("Hit BE", from_entry="L", stop=longBEPrice, qty_percent = 100 )
+    //     longBEPrice := na
+    // if (low <= longStopPrice)
+    //     longExitNow := true
+    //     strategy.close("L", comment="Hit SL")
+
+// SHORT блок
+// var bool shortExitNow = false
+// shortExitNow := false
+// if inShort
+//     shortTP1 = avg * (1 - tp1P)
+//     shortTP2 = avg * (1 - tp2P)
+//     shortTP3 = avg * (1 - tp3P)
+//     shortTP4 = avg * (1 - tp4P)
+//     shortTp1Hit := shortTp1Hit or (low <= shortTP1) or reducedNow
+//     shortHitTP4 = low <= shortTP4
+//     shortHitSL = (not shortTp1Hit) and (high >= avg * (1 + slP))
+//     shortHitBE = shortTp1Hit and (high >= avg)
+//     shortExitNow := shortHitTP4 or shortHitSL or shortHitBE
+//     shortStop = shortTp1Hit ? avg : avg * (1 + slP)
+//     if not shortHitBE and not shortHitTP4
+//         strategy.exit("S-TP1", from_entry="S", limit=shortTP1, qty_percent=tp1Qty)
+//         strategy.exit("S-TP2", from_entry="S", limit=shortTP2, qty_percent=tp2Qty)
+//         strategy.exit("S-TP3", from_entry="S", limit=shortTP3, qty_percent=tp3Qty)
+//         strategy.exit("S-TP4", from_entry="S", limit=shortTP4, qty_percent=tp4Qty)
+//     if not shortHitBE
+//         strategy.exit("S-STOP", from_entry="S", stop=shortStop)
+//     if shortHitBE
+//         strategy.close("S", comment="BE close")
+//     else if closeAfterTP4 and shortHitTP4
+//         strategy.close("S", comment="Flat after TP4")
+
+// // Сброс флагов TP1 при выходе из позы
+// if not inLong
+//     longTp1Hit := false
+// if not inShort
+//     shortTp1Hit := false
+
+// -------- «Зона сделки» (цвет по направлению, dotted бордер) --------
+// var box profitBox = na
+// var box lossBox = na
+// var line divider = na
+// var int boxDirection = 0  // 1 = long, -1 = short
+// var int longPositionLeftIndex = na
+// var int longPositionRightIndex = na
+
+// var float longPositionOpenPrice = na
+
+// // Создаём на баре входа
+// if showZone
+//     if isLongOpenned
+//         log.warning("Long opened Box")
+//         if not isPositionInitialized
+//             log.warning("INIT Box")
+//             longPositionLeftIndex := bar_index
+//             longPositionRightIndex := bar_index + 1
+
+//             longPositionOpenPrice := close
+
+//             //boxDirection := longTrigger ? 1 : -1
+            
+//             // borderCol = boxDirection == 1 ? color.new(color.green, 0) : color.new(color.red, 0)
+            
+//             // profit box
+//             //profitBoxColor = boxDirection == 1 ? color.new(#22ab94, zoneOpacity) : color.new(color.red, zoneOpacity)    
+//             profitBoxColor = color.new(#22ab94, zoneOpacity)
+//             profitBox := box.new(left = longPositionLeftIndex, bottom = close, right = longPositionRightIndex, top = high)
+//             box.set_bgcolor(profitBox, profitBoxColor)
+//             box.set_border_color(profitBox, color.new(#22ab94, 100))
+
+//             // divider 
+            
+//             divider := line.new(x1 = bar_index, y1 = close, x2 = bar_index + 10, y2 = close, extend = extend.none, color=color.white, width=1)
+
+//             // loss
+//             lossBoxColor = boxDirection == 1 ? color.new(#f23645, zoneOpacity) : color.new(color.red, zoneOpacity)    
+//             lossBox := box.new(left = longPositionLeftIndex, bottom = close, right = longPositionRightIndex, top = close)
+//             box.set_bgcolor(lossBox, lossBoxColor)
+//             box.set_border_color(lossBox, color.new(#22ab94, 100))
+//             isPositionInitialized := true
+//         else
+//             log.error(str.tostring(longExitPrice))
+//             box.set_top(profitBox, longExitPrice)
+//             box.set_right(profitBox, bar_index + 1)
+
+//             line.set_x2(divider, bar_index + 1)
+
+//             box.set_bottom(lossBox, longStopPrice)
+//             box.set_right(lossBox, bar_index + 1)
+// // else
+    //     box.delete(profitBox)
+    //     profitBox := na 
+    //     box.delete(lossBox)
+    //     lossBox := na
+    //     line.delete(myLine)
+    //     myLine := na    
+
+// Обновляем и тянем вправо (включая бар закрытия: TP4/SL/BE)
+// if isLongOpenned not na(profitBox)
+//     if (boxDirection == 1 and (isLongOpenned))
+        //initSL = refAvg * (1 - slP)
+        //tp4Y = refAvg * (1 + tp4P)
+        //topY = math.max(tp4Y, initSL)
+        //botY = math.min(tp4Y, initSL)
+        //box.set_bottom(tradeBox, botY)
+        // box.set_top(profitBox, longExitPrice)
+        // box.set_right(profitBox, bar_index + 1)
+
+        // line.set_x2(divider, bar_index + 1)
+
+        // box.set_bottom(lossBox, longStopPrice)
+        // box.set_right(lossBox, bar_index + 1)
+        //box.set_bgcolor(tradeBox, color.new(color.green, zoneOpacity))
+        //box.set_border_color(tradeBox, color.new(color.green, 0))
+        //box.set_border_style(tradeBox, line.style_dotted)
+    //if (boxDirection == -1 and (inShort or shortExitNow))
+        // initSL = refAvg * (1 + slP)
+        // tp4Y = refAvg * (1 - tp4P)
+        // topY = math.max(initSL, tp4Y)
+        // botY = math.min(initSL, tp4Y)
+        // box.set_top(tradeBox, topY)
+        // box.set_bottom(tradeBox, botY)
+        //box.set_right(profitBox, bar_index)
+        // box.set_bgcolor(tradeBox, color.new(color.red, zoneOpacity))
+        // box.set_border_color(tradeBox, color.new(color.red, 0))
+        // box.set_border_style(tradeBox, line.style_dotted)
+
+// --- Визуализация тренда ---
+// plot(emaFast, "EMA Fast (HTF)", color=color.new(color.green, 0), linewidth=2)
+// plot(emaSlow, "EMA Slow (HTF)", color=color.new(color.red, 0), linewidth=2)
+//bgcolor(state == 1 ? color.new(color.green, 95) : state == -1 ? color.new(color.red, 95) : color.new(color.gray, 95))
+
+
+
+// Таблица статуса
+// var table t = table.new(position.top_right, 1, 7, border_width=1)
+// if barstate.islast
+//     table.cell(t, 0, 0, "4H Trend", text_color=color.white, bgcolor=color.new(color.black, 0))
+//     table.cell(t, 0, 1, "Score: " + str.tostring(score, format.mintick))
+//     table.cell(t, 0, 2, "EMA: " + str.tostring(emaCrossSig) + " / slope " + str.tostring(emaSlopeSig))
+//     table.cell(t, 0, 3, "DMI: " + str.tostring(dmiSig) + " (ADX " + str.tostring(adx, format.mintick) + ")")
+//     table.cell(t, 0, 4, "RSI: " + str.tostring(rsiSig) + " (" + str.tostring(rsi, format.mintick) + ")")
+//     table.cell(t, 0, 5, "Struct: " + str.tostring(structSig))
+//     table.cell(t, 0, 6, "TP qty %: " + str.tostring(tp1Qty) + "/" + str.tostring(tp2Qty) + "/" + str.tostring(tp3Qty) + "/" + str.tostring(tp4Qty))
+//debug
+//plotshape(longTrigger, title="longTrigger", style=shape.triangleup, size=size.tiny, location=location.belowbar)
